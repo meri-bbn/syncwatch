@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Смотрим вместе</title>
+<style>
+  :root { --bg:#1c1a2b; --panel:#2a2740; --text:#f3eefc; --muted:#a49fc0; --accent:#ffb36b; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: Georgia, "Times New Roman", serif; background:var(--bg); color:var(--text); min-height:100vh; }
+  main { max-width: 900px; margin: 0 auto; padding: 20px 16px 40px; }
+  h1 { font-size: 1.6rem; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); margin: 0 0 20px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+  input { flex:1; min-width:200px; padding:12px; border-radius:8px; border:1px solid #403c60; background:var(--panel); color:var(--text); font-size:1rem; }
+  button { padding:12px 18px; border-radius:8px; border:0; background:var(--accent); color:#2a1a05; font-weight:700; font-size:1rem; cursor:pointer; }
+  button.ghost { background:var(--panel); color:var(--text); border:1px solid #403c60; }
+  button:focus-visible, input:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .video { position:relative; width:100%; aspect-ratio:16/9; background:#000; border-radius:10px; overflow:hidden; }
+  .box { position:absolute; inset:0; }
+  .box iframe { width:100%; height:100%; border:0; }
+  .status { margin-top:12px; color:var(--muted); font-size:.95rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Смотрим вместе</h1>
+  <p class="sub">Отправьте ссылку на эту страницу другу: видео будет идти синхронно.</p>
+
+  <div class="row"><button class="ghost" id="copy">Скопировать ссылку на комнату</button></div>
+  <div class="row">
+    <input id="url" placeholder="Ссылка на видео: YouTube или VK Видео">
+    <button id="load">Включить</button>
+  </div>
+
+  <div class="video">
+    <div class="box" id="ytBox"><div id="ytPlayer"></div></div>
+    <div class="box" id="vkBox" style="display:none"></div>
+  </div>
+  <p class="status" id="status">Подключаемся…</p>
+</main>
+
+<script src="https://www.youtube.com/iframe_api"></script>
+<script src="https://vk.ru/js/api/videoplayer.js"></script>
+<script>
+  if (!location.hash) location.hash = Math.random().toString(36).slice(2, 8);
+  const room = location.hash.slice(1);
+  const statusEl = document.getElementById('status');
+
+  let ws, users = 1;
+  let currentVideo = null, ignoreUntil = 0, pending = null;
+  let yt = null, ytReady = false;          // YouTube
+  let vk = null, vkTime = 0, vkStart = null;
+  let lastPos = 0, lastTs = Date.now(), localPlaying = false; // VK Видео
+
+  const kind = () => (currentVideo || '').slice(0, 2); // 'yt' или 'vk'
+  function setStatus(t) { statusEl.textContent = t || ('Комната ' + room + ' · людей в комнате: ' + users); }
+
+  // ---------- связь с сервером ----------
+  function connect() {
+    ws = new WebSocket((location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host + '/?room=' + room);
+    ws.onopen = () => setStatus();
+    ws.onclose = () => { setStatus('Связь потеряна, переподключаемся…'); setTimeout(connect, 1500); };
+    ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.type === 'users') { users = m.count; setStatus(); }
+      if (m.type === 'state') applyState(m);
+    };
+  }
+  const send = (msg) => ws && ws.readyState === 1 && ws.send(JSON.stringify(msg));
+
+  // ---------- то, что сделал сам пользователь ----------
+  function localAction(type, time) {
+    if (Date.now() < ignoreUntil) return; // это отклик на команду друга
+    send({ type, time });
+  }
+
+  // ---------- YouTube ----------
+  window.onYouTubeIframeAPIReady = () => {
+    yt = new YT.Player('ytPlayer', {
+      width: '100%', height: '100%', playerVars: { playsinline: 1, rel: 0 },
+      events: {
+        onReady: () => { ytReady = true; if (pending) applyState(pending); },
+        onStateChange: (e) => {
+          if (e.data === YT.PlayerState.PLAYING) { localPlaying = true; localAction('play', yt.getCurrentTime()); }
+          if (e.data === YT.PlayerState.
+          PAUSED) { localPlaying = false; localAction('pause', yt.getCurrentTime()); }
+        }
+      }
+    });
+  };
+
+  // ---------- VK Видео ----------
+  function loadVk(id, time, playing) {
+    const [oid, vid] = id.split(':')[1].split('_');
+    const box = document.getElementById('vkBox');
+    box.innerHTML = '';
+    const f = document.createElement('iframe');
+    f.allow = 'autoplay; encrypted-media; fullscreen; picture-in-picture';
+    f.allowFullscreen = true;
+    f.src = 'https://vk.ru/video_ext.php?oid=' + oid + '&id=' + vid + '&hd=2&js_api=1';
+    box.appendChild(f);
+    vkTime = time; vkStart = { time, playing };
+    vk = VK.VideoPlayer(f);
+    console.log('VK events:', VK.VideoPlayer.Events, 'states:', VK.VideoPlayer.States);
+    vk.on('inited', () => {
+      ignoreUntil = Date.now() + 1500;
+      if (vkStart.time > 1) vk.seek(vkStart.time);
+      if (vkStart.playing) vk.play();
+    });
+    vk.on('timeupdate', (e) => { const t = e && (e.time ?? e.currentTime); if (typeof t === 'number') vkTime = t; });
+    vk.on('started', () => { localPlaying = true; localAction('play', vkTime); });
+    vk.on('resumed', () => { localPlaying = true; localAction('play', vkTime); });
+    vk.on('paused', () => { localPlaying = false; localAction('pause', vkTime); });
+  }
+
+  // ---------- общая логика ----------
+  function showBox(k) {
+    document.getElementById('ytBox').style.display = k === 'yt' ? '' : 'none';
+    document.getElementById('vkBox').style.display = k === 'vk' ? '' : 'none';
+  }
+  function getTime() { return kind() === 'yt' ? yt.getCurrentTime() : vkTime; }
+
+  function applyState(s) {
+    if (!s.videoId) return;
+    const k = s.videoId.slice(0, 2);
+    if (k === 'yt' && !ytReady) { pending = s; return; }
+    ignoreUntil = Date.now() + 2000;
+    localPlaying = s.playing; lastPos = s.time; lastTs = Date.now();
+
+    if (s.videoId !== currentVideo) {
+      if (kind() === 'yt' && ytReady) yt.pauseVideo();
+      currentVideo = s.videoId;
+      showBox(k);
+      if (k === 'yt') {
+        yt.loadVideoById({ videoId: s.videoId.slice(3), startSeconds: s.time });
+        if (!s.playing) setTimeout(() => yt.pauseVideo(), 600);
+      } else loadVk(s.videoId, s.time, s.playing);
+      return;
+    }
+    if (Math.abs(getTime() - s.time) > 1.5) k === 'yt' ? yt.seekTo(s.time, true) : vk.seek(s.time);
+    if (k === 'yt') s.playing ? yt.playVideo() : yt.pauseVideo();
+    else s.playing ? vk.play() : vk.pause();
+  }
+
+  // ---------- кнопки ----------
+  function parseVideo(text) {
+    text = text.trim();
+    let m = text.match(/(?:v=|youtu\.be\/|shorts\/|embed\/)([\w-]{11})/);
+    if (m) return 'yt:' + m[1];
+    m = text.match(/video(-?\d+)_(\d+)/);           // vk.com / vk.ru / vkvideo.ru
+    if (m) return 'vk:' + m[1] + '_' + m[2];
+    if (/^[\w-]{11}$/.test(text)) return 'yt:' + text;
+    return null;
+  }
+  document.getElementById('load').onclick = () => {
+    const id = parseVideo(document.getElementById('url').value);
+    if (!id) { setStatus('Не похоже на ссылку YouTube или VK Видео. Проверьте и попробуйте ещё раз.'); return; }
+    send({ type: 'load', videoId: id });
+    applyState({ videoId: id, time: 0, playing: false });
+  };
+  document.getElementById('copy').onclick = async () => {
+    try { await navigator.clipboard.writeText(location.href); setStatus('Ссылка скопирована'); }
+    catch { setStatus('Скопируйте адрес из строки браузера'); }
+  };
+
+  // Ловим перемотку: если позиция прыгнула, а мы не ждали этого, сообщаем друзьям
+  setInterval(() => {
+    if (!currentVideo  (kind() === 'yt' && !ytReady)  (kind() === 'vk' && !vk)) return;
+    let pos;
+    try { pos = getTime(); } catch (e) { return; }
+    if (typeof pos !== 'number' || isNaN(pos)) return;
+    const now = Date.now();
+    const expected = lastPos + (localPlaying ? (now - lastTs) / 1000 : 0);
+    const limit = kind() === 'vk' ? 2.2 : 1.5;
+    if (now > ignoreUntil && Math.abs(pos - expected) > limit) {
+      send({ type: localPlaying ? 'play' : 'pause', time: pos });
+    }
+    lastPos = pos; lastTs = now;
+  }, 500);
+
+  connect();
+</script>
+</body>
+</html>
